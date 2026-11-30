@@ -29,9 +29,6 @@ services:
     - JWT_SECRET
     - BILLING_LOGGER_LEVEL=info
     - NODE_VERSION=17.5.0
-    - STARTUP_IMPORT
-    volumes:
-      - ${LOGS_DIR:-./input_logs}:/web/input_logs
     ports:
       - 3021:3021
     depends_on:

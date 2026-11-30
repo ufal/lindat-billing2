@@ -73,38 +73,6 @@ router.post('/api/verify-endpoint', function (req, res, next) {
 
 });
 
-router.post('/api/tail-file', function (req, res, next) {
-  let user = req.session.user;
-  if (!user) {
-    logger.trace();
-    res.status(401);
-    res.redirect(res.app.locals.baseUrl + "login");
-  } else
-  if (!user.is_admin){
-    res.redirect(res.app.locals.baseUrl + "login", {error: "Permission Denied"})
-  } else {
-    logger.trace();
-    let fileId = req.body.id;
-    let tail = req.body.tail;
-    adminController.tailLog(fileId, tail)
-    .then(data => {
-      logger.trace();
-      res.status(200);
-      res.json({
-        status : true,
-        message : 'Log file tail status updated.'
-      });
-    })
-    .catch(error => {
-      res.status(500);
-      res.json({
-        status : false,
-        message : 'Unknown Error'
-      });
-    });
-  }
-});
-
 // logged admin user !!!
 router.use('/api/data', function (req, res, next) {
   let user = req.session.user;

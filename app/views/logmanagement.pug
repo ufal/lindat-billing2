@@ -47,14 +47,5 @@ block content
                                             .col.s3 Valid Lines
                                             .col.s9(style="font-weight: bolder").
                                                 #{parseInt(log.lines_valid).toLocaleString()}
-                                        .row
-                                            .col.s3 Continous Import
-                                            .col.s9
-                                                .switch
-                                                    label
-                                                        span Off
-                                                        input.tail(type="checkbox", checked=log.tail, value=log.file_id)
-                                                        span.lever
-                                                        span On
                 else
-                    +alert('No Logs Imported Yet', 'click here to start log import', 'error')
+                    +alert('No Logs Imported Yet', 'logs are imported by scripts/log2sql.pl', 'error')

@@ -190,16 +190,3 @@ exports.getLogFiles = () => {
     });
   });
 };
-
-exports.tailLog = (fileId, tail) => {
-  logger.trace();
-  return new promise((resolve, reject) => {
-    db.logs.setLogTail(fileId, tail)
-    .then(data => {
-      resolve(data);
-    })
-    .catch(err => {
-      reject(err);
-    });
-  });
-}

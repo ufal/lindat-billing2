@@ -12,7 +12,6 @@ const methodOverride = require('method-override');
 const logger = require('./logger');
 const config = require('config');
 const routes = require('./routes');
-const logManager = require('./log-manager/importLogs');
 const db = require('./db');
 //const cors = require('cors');
 
@@ -104,14 +103,7 @@ async function loadNewServices (new_service_list) {
 loadNewServices(
   config.logs.add_services_if_not_exist && Array.isArray(config.logs.new_service_list)
   ? config.logs.new_service_list
-  : [] ).then(() => {
-    logger.debug("starting import log entries");
-    if(config.logs.import_on_startup) {
-      logManager.readAndMonitorFiles(config.logs.path);
-    } else {
-      logManager.filesChangesMonitor(config.logs.path);
-    }
-    });
+  : [] );
 
 app.use(cookeParser());
 
