@@ -22,7 +22,6 @@ my $strp2 = DateTime::Format::Strptime->new(
   on_error => 'croak',
 );
 
-my $today = DateTime->today->ymd;
 my $outdir = '.';
 my (@logfiles,$dbuser,$dbhost,$dbdatabase,$dbpassword);
 my $dbport = 5432;
@@ -99,16 +98,14 @@ for my $lf (@logfiles_sorted) {
     my $date = get_datetime($line);
     next unless $date;
     next if $date < $first_day_to_import;
-    if($date->ymd lt $today){
-      if(!$last_date || $last_date lt $date->ymd){
-    	  close OUT unless $last_date;
-    	  $last_date = $date->ymd;
-    	  open OUT, ">$outdir/$last_date.log" or die "Could not open $outdir/$last_date.log: $!";
-      }
-      print OUT $line;
-      } else {
-      	last;
-      }
+    # lines of the current (open) day are written too - log2sql.pl uses them to detect
+    # that the previous day is closed, but it does not export the open day itself
+    if(!$last_date || $last_date lt $date->ymd){
+      close OUT if $last_date;
+      $last_date = $date->ymd;
+      open OUT, ">$outdir/$last_date.log" or die "Could not open $outdir/$last_date.log: $!";
+    }
+    print OUT $line;
   }
   close IN;
 }
