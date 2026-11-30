@@ -172,6 +172,23 @@ sub process_file {
     my $escapedline = $line;
     $escapedline =~ s/\\/\\\\/g;
     $escapedline =~ s/^message repeated.*?\[ *(.*)\]$/$1/;
+
+    # every line with a valid time moves the horizon (also lines that are not billed),
+    # it is an evidence that earlier periods are closed
+    my ($line_time_local) = $escapedline =~ /^[0-9.]+ - [^\s]+ \[(\d{2}\/\w{3}\/\d{4}:\d{2}:\d{2}:\d{2})/;
+    next unless $line_time_local;
+    my $time = parse_log_time($line_time_local, \%epoch_cache);
+    next unless defined $time;
+    if($time > $max_seen){
+      $max_seen = $time;
+      # check closed periods once per hour of log time
+      my $max_hour = $max_seen - $max_seen % 3600;
+      if($max_hour != $checked_hour){
+        $checked_hour = $max_hour;
+        flush_closed($max_seen - $grace);
+      }
+    }
+
     my ($remote_addr, $remote_user, $time_local, $method, $request, $protocol, $status, $body_bytes_sent, $http_referer, $http_user_agent, $billing) =
         $escapedline =~ /^([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+) - ([^\s]+) \[(\d{2}\/\w{3}\/\d{4}:\d{2}:\d{2}:\d{2} \+\d{4})\] +"([A-Z]+) ([^" ]*) ([^" ]*)" (2\d\d) ([-\d]*) "([^"]*)" "([^"]*)" [^\s]* [^\s]* [^\s].*?(billing.*)$/;
     next unless $status;
@@ -186,8 +203,6 @@ sub process_file {
     }
     next unless defined $service_id;
 
-    my $time = parse_log_time($time_local, \%epoch_cache);
-    next unless defined $time;
     if($loaded_until && $time < $loaded_until){
       $stats{already_loaded}++;
       next;
@@ -204,7 +219,6 @@ sub process_file {
     $body_bytes_sent = 0 unless $body_bytes_sent =~ /^\d+$/;
     my $token_id = get_token_id($token, $time);
 
-    $max_seen = $time if $time > $max_seen;
     my $day = $time - $time % 86400;
     my $hour = $time - $time % 3600;
     my $h = $days{$day}->{hours}->{$hour} //= {ip => {}, aggr => {}};
@@ -223,13 +237,6 @@ sub process_file {
     $file->{first_line_checksum} //= Digest::MD5::md5_hex($line);
     $file->{last_line} = $line;
     $file->{last_day} = $day if !defined $file->{last_day} || $day > $file->{last_day};
-
-    # check closed periods once per hour of log time
-    my $max_hour = $max_seen - $max_seen % 3600;
-    if($max_hour != $checked_hour){
-      $checked_hour = $max_hour;
-      flush_closed($max_seen - $grace);
-    }
   }
   close $log;
   $file->{last_read_line_checksum} = Digest::MD5::md5_hex($file->{last_line}) if defined $file->{last_line};
