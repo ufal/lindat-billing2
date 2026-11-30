@@ -1,35 +1,67 @@
-name: Publish Docker image to GitHub Package Registry
-on: 
+name: Publish Docker image to GitHub Container Registry
+
+on:
   push:
     branches: master
   pull_request:
     branches: master
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ghcr.io/ufal/lindat-billing
+
 jobs:
   build:
-    runs-on: ubuntu-latest 
-    
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
     steps:
-    - name: Get docker tag
-      id: tag
-      run: |
-        MYTAG=$(echo $GITHUB_REF | sed -e 's#refs/heads/master#latest#' | sed -e 's#refs/pull/\([^/]*\)/.*#pr_\1#')
-        echo "MYTAG=$MYTAG"
-        echo "::set-output name=DOCKER_TAG::$MYTAG"
-      env:
-        GITHUB_REF: ${{ github.ref }}
-        
-    - name: Copy Repo Files
-      uses: actions/checkout@v2
-                 
-     #This Action Emits 2 Variables, IMAGE_SHA_NAME and IMAGE_URL 
-     #which you can reference in subsequent steps
-    - name: Publish Docker Image to GPR
-      uses: machine-learning-apps/gpr-docker-publish@master
-      id: docker
-      with:
-        IMAGE_NAME: 'lindat-billing'
-        TAG: ${{ steps.tag.outputs.DOCKER_TAG }}
-        DOCKERFILE_PATH: 'Docker/frontend/Dockerfile'
-        BUILD_CONTEXT: './'
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # PRs from forks and Dependabot cannot write packages -> only build the image, do not push
+      - name: Decide whether to push
+        id: push
+        run: |
+          if [ "${{ github.event_name }}" = "push" ] || \
+             { [ "${{ github.event.pull_request.head.repo.full_name }}" = "${{ github.repository }}" ] && \
+               [ "${{ github.actor }}" != "dependabot[bot]" ]; }; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Log in to GitHub Container Registry
+        if: steps.push.outputs.enabled == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Tags: latest (master), pr_<number> (pull request), sha-<commit> (for rollback to a specific version)
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=ref,event=pr,prefix=pr_
+            type=sha,prefix=sha-
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Docker/frontend/Dockerfile
+          push: ${{ steps.push.outputs.enabled == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
