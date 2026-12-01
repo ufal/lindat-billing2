@@ -7,12 +7,14 @@ UNTIL_ARG := $(if $(UNTIL),--until '$(UNTIL)')
 
 include config.sh
 
+# the password goes to perl / psql via environment (libpq reads PGPASSWORD), so it is not echoed to logs
+export PGPASSWORD := $(PASSWORD)
+
 get-new-logs: $(DATE)
 	perl ./get-new-logs.pl --db-host $(DB_HOST) \
 	                       --db-database $(DB_NAME) \
 	                       --db-user $(USER_NAME) \
-	                       --db-password='$(PASSWORD)' \
-	                       --out-dir $(DIR) \
+		                       --out-dir $(DIR) \
 	                       --in-files $(IN)
 	ls -l $(DIR)
 
@@ -26,16 +28,14 @@ convert:
 	perl ./log2sql.pl --db-host $(DB_HOST) \
 	                       --db-database $(DB_NAME) \
 	                       --db-user $(USER_NAME) \
-	                       --db-password='$(PASSWORD)' \
-	                       --out-dir $(DIR) $(UNTIL_ARG) \
+		                       --out-dir $(DIR) $(UNTIL_ARG) \
 	                       --in-files $(DIR)/*.log
 
 convert-single-logfile: $(LOGFILE)
 	perl ./log2sql.pl --db-host $(DB_HOST) \
 	                       --db-database $(DB_NAME) \
 	                       --db-user $(USER_NAME) \
-	                       --db-password='$(PASSWORD)' \
-	                       --out-dir $(DIR) $(UNTIL_ARG) \
+		                       --out-dir $(DIR) $(UNTIL_ARG) \
 	                       --in-files $(LOGFILE)
 
 # regular import from daily log files written by rsyslog (no get-new-logs step):
@@ -46,8 +46,7 @@ import-new: $(DATE)
 	perl ./log2sql.pl --db-host $(DB_HOST) \
 	                       --db-database $(DB_NAME) \
 	                       --db-user $(USER_NAME) \
-	                       --db-password='$(PASSWORD)' \
-	                       --out-dir $(DIR) $(UNTIL_ARG) \
+		                       --out-dir $(DIR) $(UNTIL_ARG) \
 	                       --in-files $(LOGS)
 	$(MAKE) import DIR=$(DIR)
 
@@ -60,15 +59,13 @@ reimport: $(DATE)
 	perl ./log2sql.pl --db-host $(DB_HOST) \
 	                       --db-database $(DB_NAME) \
 	                       --db-user $(USER_NAME) \
-	                       --db-password='$(PASSWORD)' \
-	                       --out-dir $(DIR) \
+		                       --out-dir $(DIR) \
 	                       --reimport $(PERIOD) \
 	                       --in-files $(LOGFILES)
 	$(MAKE) import DIR=$(DIR)
 
 # sql files are imported in order (sort puts each month after its days), stops on the first error
 import:
-	export PGPASSWORD=$(PASSWORD); \
 	for f in $$(ls $(DIR)/*.sql | sort); do \
 	  echo "INFO: importing $$f"; \
 	  psql -q -v ON_ERROR_STOP=1 \
