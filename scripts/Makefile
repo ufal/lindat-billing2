@@ -38,6 +38,19 @@ convert-single-logfile: $(LOGFILE)
 	                       --out-dir $(DIR) $(UNTIL_ARG) \
 	                       --in-files $(LOGFILE)
 
+# regular import from daily log files written by rsyslog (no get-new-logs step):
+# files last modified before the data in the database are skipped, only closed periods are loaded
+#   make import-new
+LOGS := /var/log/lindat_nginx/access-*.log*
+import-new: $(DATE)
+	perl ./log2sql.pl --db-host $(DB_HOST) \
+	                       --db-database $(DB_NAME) \
+	                       --db-user $(USER_NAME) \
+	                       --db-password='$(PASSWORD)' \
+	                       --out-dir $(DIR) $(UNTIL_ARG) \
+	                       --in-files $(LOGS)
+	$(MAKE) import DIR=$(DIR)
+
 # replaces an already loaded day (PERIOD=YYYY-MM-DD) or month (PERIOD=YYYY-MM) with data
 # recomputed from LOGFILES (lines outside of PERIOD are ignored, so whole monthly logs can be used)
 #   make reimport PERIOD=2021-12-05 LOGFILES="/var/log/lindat_nginx_access-2021-12.log"

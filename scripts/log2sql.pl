@@ -48,6 +48,7 @@ my $outdir = '.';
 my (@logfiles, $dbuser, $dbhost, $dbdatabase, $dbpassword, $until, $reimport);
 my $dbport = 5432;
 my $grace = 900;
+my $work_mem = '512MB';   # for month aggregation (GROUP BY of all day rows of a month)
 my $ignore = qr/\.(gif|jpg|jpeg|tiff|png|js|css|eot|ico|svg)$/;
 
 my %MONTH_NUM = (Jan => 1, Feb => 2, Mar => 3, Apr => 4, May => 5, Jun => 6,
@@ -67,6 +68,7 @@ GetOptions (
             'until=s' => \$until,       # input is complete before this time: YYYY-MM-DD[ HH:MM[:SS]]
             'grace=i' => \$grace,       # seconds after the end of a period needed to consider it closed
             'reimport=s' => \$reimport, # YYYY-MM-DD or YYYY-MM: replace this (already loaded) period
+            'work-mem=s' => \$work_mem, # PostgreSQL work_mem for month aggregation
         ) or die "Invalid arguments\n";
 
 die "No input files (--in-files)\n" unless @logfiles;
@@ -155,7 +157,23 @@ $dbi->disconnect();
 
 # ------------------------------------------------------------------ processing
 
+# skip files that were last written before the data already in the database (or before the reimported period);
+# one day margin: mtime is real time, period bounds are wall-clock time of the log
+my $skip_before = defined $reimport ? $re_start : $loaded_until;
+if($skip_before){
+  my @old = grep { (stat $_)[9] < $skip_before - 86400 } @logfiles;
+  if(@old){
+    my %old = map { $_ => 1 } @old;
+    @logfiles = grep { !$old{$_} } @logfiles;
+    print STDERR "INFO: ", scalar(@old), " input files skipped - last modified before ", fmt($skip_before - 86400), "\n";
+  }
+}
 my %first_time = map { $_ => first_timestamp($_) } @logfiles;
+if(defined $reimport){
+  my @later = grep { $first_time{$_} >= $re_end } @logfiles;
+  @logfiles = grep { $first_time{$_} < $re_end } @logfiles;
+  print STDERR "INFO: ", scalar(@later), " input files skipped - they start after the reimported period\n" if @later;
+}
 for my $log_file_path (sort { $first_time{$a} <=> $first_time{$b} } @logfiles) {
   process_file($log_file_path);
 }
@@ -193,13 +211,13 @@ sub process_file {
   my $log_file_path = shift;
   my $log_file = basename($log_file_path);
   if($known_files{$log_file} && !defined $reimport){
-    print STDERR "ERROR: skipping $log_file - file exists in database\n";
+    print STDERR "INFO: skipping $log_file - already recorded in log_files\n";
     return;
   }
   my $file = {name => $log_file, lines_read => 0, lines_valid => 0, done => 0, last_day => undef};
   push @files, $file;
   print STDERR "INFO: Start processing $log_file_path\n";
-  open my $log, '<', $log_file_path or die "Could not open $log_file_path: $!";
+  my $log = open_log($log_file_path);
   my $checked = 0;
   my %epoch_cache;
   while(my $line = <$log>){
@@ -374,6 +392,7 @@ sub finish_month {
 \\set ON_ERROR_STOP on
 BEGIN;
 DO \$\$ BEGIN RAISE NOTICE 'IMPORTING MONTH $name [%]', clock_timestamp(); END; \$\$;
+SET LOCAL work_mem = '$work_mem';
 ", sql_month($m), "COMMIT;\n";
   close $sql;
 }
@@ -458,7 +477,7 @@ DELETE FROM log_aggr WHERE period_level IN ('hour', 'day') AND period_start_date
                "\\copy log_aggr($AGGR_COLUMNS) FROM '$r->[2]'\n";
   }
   print $sql sql_days($re_start, $re_end);
-  print $sql "-- month rows\n", sql_month($m) if $month_closed;
+  print $sql "-- month rows\nSET LOCAL work_mem = '$work_mem';\n", sql_month($m) if $month_closed;
   print $sql "COMMIT;\n";
   close $sql;
   print STDERR "INFO: reimport of $reimport written to $sql_file",
@@ -570,9 +589,23 @@ sub parse_log_time {
   return $hour + $M * 60 + $S;
 }
 
+# plain or compressed (.gz, .zst, .xz) log file
+sub open_log {
+  my $path = shift;
+  my %unpack = (gz => ['gzip', '-dc'], zst => ['zstd', '-dcq'], xz => ['xz', '-dc']);
+  my ($ext) = $path =~ /\.(gz|zst|xz)$/;
+  my $fh;
+  if($ext){
+    open $fh, '-|', @{$unpack{$ext}}, $path or die "Could not run $unpack{$ext}->[0] for $path: $!";
+  } else {
+    open $fh, '<', $path or die "Could not open $path: $!";
+  }
+  return $fh;
+}
+
 sub first_timestamp {
   my $path = shift;
-  open my $fh, '<', $path or die "Could not open $path: $!";
+  my $fh = open_log($path);
   while(my $line = <$fh>){
     if($line =~ /^[0-9.]+ - [^\s]+ \[(\d{2}\/\w{3}\/\d{4}:\d{2}:\d{2}:\d{2})/){
       my $t = parse_log_time($1, {});
