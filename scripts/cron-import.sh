@@ -15,7 +15,10 @@ KEEP_DAYS="${KEEP_DAYS:-30}"
 LOCK="$OUT/.cron-import.lock"
 
 export LC_ALL=C.UTF-8
-export PATH=/usr/local/bin:/usr/bin:/bin
+# perl with DBI/DBD::Pg is installed via perlbrew (cron starts with a minimal environment)
+if [ -f "$HOME/perl5/perlbrew/etc/bashrc" ]; then
+  source "$HOME/perl5/perlbrew/etc/bashrc"
+fi
 
 mkdir -p "$OUT"
 exec 9>"$LOCK"
