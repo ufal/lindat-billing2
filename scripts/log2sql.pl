@@ -2,21 +2,29 @@
 #
 # Converts nginx access logs into aggregated billing data.
 #
-# Output (in --out-dir) is a set of tab separated dumps and psql scripts that load
-# them with \copy only - no UPDATE / INSERT is generated:
-#   YYYY-MM-DD.sql       closed day: hour + day rows (log_ip_aggr, log_aggr), finished log files
-#   YYYY-MM.month.sql    closed month: month rows (log_ip_aggr, log_aggr)
+# Perl aggregates only hours; everything above is computed in the database:
+#   - hour rows (log_ip_aggr, log_aggr tokens + endpoints) are loaded by \copy
+#   - day rows are INSERT ... SELECT from the hour rows of the day
+#   - month rows are INSERT ... SELECT from the day rows of the month
+# No UPDATE is generated. Memory of this script = hours that are still open (usually 1-2).
+#
+# Output (in --out-dir):
+#   YYYY-MM-DD.sql       closed day: \copy hours, insert day, record finished log files
+#   YYYY-MM.month.sql    closed month: delete + insert month rows (from day rows in the database)
 # Every script is one transaction; `ls *.sql | sort` gives the correct import order.
 #
 # Only closed periods are exported:
-#   - a period is closed when the input contains a line at least --grace seconds after
-#     the end of the period (nginx logs are not strictly ordered), or when the period
-#     ends before --until (the caller states that the input is complete up to that time;
-#     --until never closes anything after the last day present in the input)
-#   - data of a period that is still open is not exported at all; a later run picks it
-#     up again from the logs (lines older than the last loaded day are skipped)
-#   - month summary is built in memory; if a part of the month is already in the database,
-#     the month aggregation is seeded from its day rows, so the month can be loaded by COPY
+#   - a period is closed when the input contains a line (any line with a valid time) at least
+#     --grace seconds after the end of the period (nginx logs are not strictly ordered),
+#     or when the period ends before --until (the caller states that the input is complete
+#     up to that time; --until never closes anything after the last day present in the input)
+#   - data of a day that is still open is not exported at all; a later run reads it again
+#     from the logs (lines older than the last loaded day are skipped)
+#   - a line that comes after its hour was closed is dropped (counted as "late")
+#
+# --reimport YYYY-MM-DD | YYYY-MM replaces an already loaded day / month instead:
+#   reimport-<period>.sql deletes hour + day rows of the period, loads new hours, inserts days
+#   and, when the month is closed, recomputes the month rows (other days are taken from the database)
 #
 # All input files are processed as one stream (sorted by their first timestamp),
 # so input can be split by days, months or not at all.
@@ -37,13 +45,16 @@ use Time::Local qw(timegm);
 use POSIX qw(strftime);
 
 my $outdir = '.';
-my (@logfiles, $dbuser, $dbhost, $dbdatabase, $dbpassword, $until);
+my (@logfiles, $dbuser, $dbhost, $dbdatabase, $dbpassword, $until, $reimport);
 my $dbport = 5432;
 my $grace = 900;
 my $ignore = qr/\.(gif|jpg|jpeg|tiff|png|js|css|eot|ico|svg)$/;
 
 my %MONTH_NUM = (Jan => 1, Feb => 2, Mar => 3, Apr => 4, May => 5, Jun => 6,
                  Jul => 7, Aug => 8, Sep => 9, Oct => 10, Nov => 11, Dec => 12);
+
+my $IP_COLUMNS = 'period_start_date, period_end_date, period_level, ip, service_id, cnt_requests, cnt_units, cnt_body_bytes_sent, token_used';
+my $AGGR_COLUMNS = 'period_start_date, period_end_date, period_level, endpoint_id, token_id, service_id, cnt_requests, cnt_units, cnt_body_bytes_sent';
 
 GetOptions (
             'in-files=s{1,}' => \@logfiles,
@@ -53,8 +64,9 @@ GetOptions (
             'db-database=s' => \$dbdatabase,
             'db-password=s' => \$dbpassword,
             'db-port=i' => \$dbport,
-            'until=s' => \$until,   # input is complete before this time: YYYY-MM-DD[ HH:MM[:SS]]
-            'grace=i' => \$grace,   # seconds after the end of a period needed to consider it closed
+            'until=s' => \$until,       # input is complete before this time: YYYY-MM-DD[ HH:MM[:SS]]
+            'grace=i' => \$grace,       # seconds after the end of a period needed to consider it closed
+            'reimport=s' => \$reimport, # YYYY-MM-DD or YYYY-MM: replace this (already loaded) period
         ) or die "Invalid arguments\n";
 
 die "No input files (--in-files)\n" unless @logfiles;
@@ -64,6 +76,16 @@ if(defined $until){
   my ($y, $m, $d, $H, $M, $S) = $until =~ /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?)?$/
     or die "Invalid --until '$until', expected YYYY-MM-DD[ HH:MM[:SS]]\n";
   $until_epoch = timegm($S // 0, $M // 0, $H // 0, $d, $m - 1, $y);
+}
+
+# reimport mode: only lines inside [$re_start, $re_end) are read, the input is considered complete
+my ($re_start, $re_end);
+if(defined $reimport){
+  my ($y, $m, $d) = $reimport =~ /^(\d{4})-(\d{2})(?:-(\d{2}))?$/
+    or die "Invalid --reimport '$reimport', expected YYYY-MM-DD or YYYY-MM\n";
+  $re_start = timegm(0, 0, 0, $d // 1, $m - 1, $y);
+  $re_end = defined $d ? $re_start + 86400 : month_end($re_start);
+  die "--until can not be combined with --reimport\n" if defined $until;
 }
 
 my $dbi = DBI->connect("dbi:Pg:host=$dbhost;database=$dbdatabase;port=$dbport", $dbuser, $dbpassword, { RaiseError => 1, AutoCommit => 0, ReadOnly => 1 });
@@ -88,7 +110,7 @@ for my $r (@{$dbi->selectall_arrayref(q{
   $tokens{$r->[1]} = {id => $r->[0], start => parse_db_ts($r->[2]), end => parse_db_ts($r->[3])};
 }
 
-# ip => [[endpoint_id, start], ...]  (same condition as the former SQL join)
+# ip => [[endpoint_id, start], ...]  (same condition as the day / month SQL, see sql_days)
 my %endpoints;
 for my $r (@{$dbi->selectall_arrayref(q{
     SELECT endpoint_id, host(ip), to_char(start_date, 'YYYY-MM-DD HH24:MI:SS')
@@ -113,14 +135,22 @@ print STDERR "INFO: data loaded until ", ($loaded_until ? fmt($loaded_until) : '
 # log_aggr key:          "endpoint_id\ttoken_id\tservice_id"
 # value:                 [requests, units, body_bytes_sent]
 
-my %days;      # day start => {hours => {hour start => {ip => {}, aggr => {}}}}
-my %months;    # month start => {ip => {}, aggr => {}, legacy => 0|1}
-my $flushed_until = $loaded_until // 0;   # days before this are exported (or in database)
+my %hours;           # open hours: hour start => {ip => {}, aggr => {}}
+my %day_out;         # days with exported hours: day start => {ip_fh, aggr_fh, ip_file, aggr_file}
+my %months_pending;  # months that get month rows when closed
+my $flushed_until = $loaded_until // 0;   # hours before this are exported (or in database)
 my $max_seen = 0;
-my %stats = (already_loaded => 0, late => 0, open => 0);
-my @files;     # per input file info, see process_file
+my %stats = (already_loaded => 0, late => 0, outside => 0);
+my @files;           # per input file info, see process_file
+my @reimport_days;   # reimport mode: [day start, ip file, aggr file]
 
-seed_months();
+if(defined $reimport){
+  die "Period $reimport is not loaded in the database yet (loaded until ".($loaded_until ? fmt($loaded_until) : '-')."), use the normal import\n"
+    unless $loaded_until && $re_end <= $loaded_until;
+  $flushed_until = $re_start;
+} else {
+  find_pending_months();
+}
 $dbi->disconnect();
 
 # ------------------------------------------------------------------ processing
@@ -131,7 +161,9 @@ for my $log_file_path (sort { $first_time{$a} <=> $first_time{$b} } @logfiles) {
 }
 
 my $horizon = $max_seen - $grace;
-if(defined $until_epoch && $max_seen){
+if(defined $reimport){
+  $horizon = $re_end;
+} elsif(defined $until_epoch && $max_seen){
   # --until can close periods only up to the end of the last day present in the input
   # (no new data => nothing is closed, e.g. when all input files were skipped)
   my $last_day_end = $max_seen - $max_seen % 86400 + 86400;
@@ -139,24 +171,28 @@ if(defined $until_epoch && $max_seen){
   $horizon = $until_horizon if $until_horizon > $horizon;
 }
 flush_closed($horizon);
+write_reimport_sql() if defined $reimport;
 
-for my $d (sort { $a <=> $b } keys %days){
-  my $cnt = 0;
-  $cnt += $_->{ip}->{"\\N\t\\N\tt"}->[0] // 0 for values %{$days{$d}->{hours}};
-  print STDERR "INFO: day ", fmt_day($d), " is not closed - not exported ($cnt requests)\n";
+my %open_days;
+$open_days{$_ - $_ % 86400} += $hours{$_}->{ip}->{"\\N\t\\N\tt"}->[0] // 0 for keys %hours;
+$open_days{$_} //= 0 for keys %day_out;
+for my $d (sort { $a <=> $b } keys %open_days){
+  print STDERR "INFO: day ", fmt_day($d), " is not closed - not exported ($open_days{$d} requests in open hours)\n";
+  unlink map { File::Spec->catfile($outdir, $day_out{$d}->{$_}) } qw/ip_file aggr_file/ if $day_out{$d};
 }
-for my $m (sort { $a <=> $b } keys %months){
-  print STDERR "INFO: month ", fmt_month($m), " is not closed - not exported\n";
+for my $m (sort { $a <=> $b } keys %months_pending){
+  print STDERR "INFO: month ", fmt_month($m), " is not closed - month rows not exported\n";
 }
 print STDERR "INFO: $stats{already_loaded} lines skipped - already in database\n" if $stats{already_loaded};
-print STDERR "WARNING: $stats{late} lines dropped - their period was already closed (increase --grace?)\n" if $stats{late};
+print STDERR "INFO: $stats{outside} lines skipped - outside of the reimported period\n" if $stats{outside};
+print STDERR "WARNING: $stats{late} lines dropped - their hour was already closed (increase --grace?)\n" if $stats{late};
 print STDERR "INFO: horizon (closed before): ", ($horizon > 0 ? fmt($horizon) : '-'), "\n";
 
 
 sub process_file {
   my $log_file_path = shift;
   my $log_file = basename($log_file_path);
-  if($known_files{$log_file}){
+  if($known_files{$log_file} && !defined $reimport){
     print STDERR "ERROR: skipping $log_file - file exists in database\n";
     return;
   }
@@ -164,7 +200,7 @@ sub process_file {
   push @files, $file;
   print STDERR "INFO: Start processing $log_file_path\n";
   open my $log, '<', $log_file_path or die "Could not open $log_file_path: $!";
-  my $checked_hour = 0;
+  my $checked = 0;
   my %epoch_cache;
   while(my $line = <$log>){
     $file->{lines_read}++;
@@ -181,10 +217,9 @@ sub process_file {
     next unless defined $time;
     if($time > $max_seen){
       $max_seen = $time;
-      # check closed periods once per hour of log time
-      my $max_hour = $max_seen - $max_seen % 3600;
-      if($max_hour != $checked_hour){
-        $checked_hour = $max_hour;
+      # check closed periods every 5 minutes of log time
+      if($max_seen - $checked >= 300){
+        $checked = $max_seen;
         flush_closed($max_seen - $grace);
       }
     }
@@ -203,7 +238,12 @@ sub process_file {
     }
     next unless defined $service_id;
 
-    if($loaded_until && $time < $loaded_until){
+    if(defined $reimport){
+      if($time < $re_start || $time >= $re_end){
+        $stats{outside}++;
+        next;
+      }
+    } elsif($loaded_until && $time < $loaded_until){
       $stats{already_loaded}++;
       next;
     }
@@ -219,9 +259,8 @@ sub process_file {
     $body_bytes_sent = 0 unless $body_bytes_sent =~ /^\d+$/;
     my $token_id = get_token_id($token, $time);
 
-    my $day = $time - $time % 86400;
     my $hour = $time - $time % 3600;
-    my $h = $days{$day}->{hours}->{$hour} //= {ip => {}, aggr => {}};
+    my $h = $hours{$hour} //= {ip => {}, aggr => {}};
 
     for my $ip ($remote_addr, '\N') {
       for my $service ($service_id, '\N'){
@@ -233,6 +272,7 @@ sub process_file {
       add($h->{aggr}, "\\N\t$token_id\t$_", $unit, $body_bytes_sent) for ($service_id, '\N');
     }
 
+    my $day = $time - $time % 86400;
     $file->{lines_valid}++;
     $file->{first_line_checksum} //= Digest::MD5::md5_hex($line);
     $file->{last_line} = $line;
@@ -246,58 +286,59 @@ sub process_file {
 }
 
 
-# export all days and months that end before $horizon
+# export all hours, days and months that end before $horizon
 sub flush_closed {
   my $horizon = shift;
-  for my $d (sort { $a <=> $b } keys %days){
-    last if $d + 86400 > $horizon;
-    flush_day($d);
+  for my $hs (sort { $a <=> $b } keys %hours){
+    last if $hs + 3600 > $horizon;
+    flush_hour($hs);
   }
-  for my $m (sort { $a <=> $b } keys %months){
+  for my $d (sort { $a <=> $b } keys %day_out){
+    last if $d + 86400 > $horizon;
+    finish_day($d);
+  }
+  return if defined $reimport;
+  for my $m (sort { $a <=> $b } keys %months_pending){
     my $end = month_end($m);
     next if $end > $horizon;
-    next if grep { $_ >= $m && $_ < $end } keys %days;
-    flush_month($m);
+    next if grep { $_ >= $m && $_ < $end } keys %day_out;
+    finish_month($m);
   }
 }
 
 
-sub flush_day {
+# closed hour: rows are appended to the dump files of its day
+sub flush_hour {
+  my $hs = shift;
+  my $h = delete $hours{$hs};
+  my $d = $hs - $hs % 86400;
+  my $out = $day_out{$d} //= do {
+    my $name = fmt_day($d);
+    my %o = (ip_file => "$name.ip_aggr.tsv", aggr_file => "$name.aggr.tsv");
+    open $o{ip_fh}, '>', File::Spec->catfile($outdir, $o{ip_file}) or die "Could not open $o{ip_file}: $!";
+    open $o{aggr_fh}, '>', File::Spec->catfile($outdir, $o{aggr_file}) or die "Could not open $o{aggr_file}: $!";
+    \%o;
+  };
+  print_ip_rows($out->{ip_fh}, $h->{ip}, $hs, $hs + 3600, 'hour');
+  print_aggr_rows($out->{aggr_fh}, {%{$h->{aggr}}, %{endpoint_rows($h->{ip}, $hs)}}, $hs, $hs + 3600, 'hour');
+  $flushed_until = $hs + 3600 if $hs + 3600 > $flushed_until;
+}
+
+
+sub finish_day {
   my $d = shift;
-  my $day = delete $days{$d};
-  my $end = $d + 86400;
+  my $out = delete $day_out{$d};
+  close $out->{ip_fh};
+  close $out->{aggr_fh};
   my $name = fmt_day($d);
-  print STDERR "INFO: exporting closed day $name\n";
-  my %day_ip;
-  my %day_tokens;
 
-  my $ip_file = "$name.ip_aggr.tsv";
-  my $aggr_file = "$name.aggr.tsv";
-  open my $ip_fh, '>', File::Spec->catfile($outdir, $ip_file) or die "Could not open $ip_file: $!";
-  open my $aggr_fh, '>', File::Spec->catfile($outdir, $aggr_file) or die "Could not open $aggr_file: $!";
-
-  for my $hs (sort { $a <=> $b } keys %{$day->{hours}}){
-    my $h = $day->{hours}->{$hs};
-    print_ip_rows($ip_fh, $h->{ip}, $hs, $hs + 3600, 'hour');
-    print_aggr_rows($aggr_fh, {%{$h->{aggr}}, %{endpoint_rows($h->{ip}, $hs)}}, $hs, $hs + 3600, 'hour');
-    merge(\%day_ip, $h->{ip});
-    merge(\%day_tokens, $h->{aggr});
+  if(defined $reimport){
+    push @reimport_days, [$d, $out->{ip_file}, $out->{aggr_file}];
+    return;
   }
-  my $day_endpoints = endpoint_rows(\%day_ip, $d);
-  print_ip_rows($ip_fh, \%day_ip, $d, $end, 'day');
-  print_aggr_rows($aggr_fh, {%day_tokens, %$day_endpoints}, $d, $end, 'day');
-  close $ip_fh;
-  close $aggr_fh;
+  $months_pending{month_start($d)} = 1;
 
-  # month aggregation
-  my $ms = month_start($d);
-  my $month = $months{$ms} //= {ip => {}, aggr => {}, legacy => 0};
-  merge($month->{ip}, \%day_ip);
-  merge($month->{aggr}, \%day_tokens);
-  merge($month->{aggr}, $day_endpoints);
-
-  $flushed_until = $end if $end > $flushed_until;
-
+  print STDERR "INFO: exporting closed day $name\n";
   my $start_sql = fmt($d);
   open my $sql, '>', File::Spec->catfile($outdir, "$name.sql") or die "Could not open $name.sql: $!";
   print $sql "-- $name: hour and day aggregations (generated by log2sql.pl)
@@ -306,13 +347,14 @@ sub flush_day {
 BEGIN;
 DO \$\$ BEGIN RAISE NOTICE 'IMPORTING DAY $name [%]', clock_timestamp(); END; \$\$;
 DO \$\$ BEGIN
-  IF EXISTS (SELECT 1 FROM log_ip_aggr WHERE period_level = 'day' AND period_start_date = '$start_sql') THEN
+  IF EXISTS (SELECT 1 FROM log_ip_aggr WHERE period_level IN ('hour', 'day')
+               AND period_start_date >= '$start_sql' AND period_start_date < '".fmt($d + 86400)."') THEN
     RAISE EXCEPTION 'day $name is already loaded';
   END IF;
 END; \$\$;
-\\copy log_ip_aggr(period_start_date, period_end_date, period_level, ip, service_id, cnt_requests, cnt_units, cnt_body_bytes_sent, token_used) FROM '$ip_file'
-\\copy log_aggr(period_start_date, period_end_date, period_level, endpoint_id, token_id, service_id, cnt_requests, cnt_units, cnt_body_bytes_sent) FROM '$aggr_file'
-";
+\\copy log_ip_aggr($IP_COLUMNS) FROM '$out->{ip_file}'
+\\copy log_aggr($AGGR_COLUMNS) FROM '$out->{aggr_file}'
+", sql_days($d, $d + 86400);
   my $files_file = record_finished_files($d);
   print $sql "\\copy log_files(file_id, file_name, first_line_checksum, last_read_line_checksum, lines_read, lines_valid, tail, status) FROM '$files_file'
 DO \$\$ BEGIN PERFORM setval(pg_get_serial_sequence('log_files', 'file_id'), (SELECT MAX(file_id) FROM log_files)); END; \$\$;
@@ -322,43 +364,105 @@ DO \$\$ BEGIN PERFORM setval(pg_get_serial_sequence('log_files', 'file_id'), (SE
 }
 
 
-sub flush_month {
+sub finish_month {
   my $m = shift;
-  my $month = delete $months{$m};
+  delete $months_pending{$m};
   my $name = fmt_month($m);
-  my $end = month_end($m);
   print STDERR "INFO: exporting closed month $name\n";
-  my $ip_file = "$name.month.ip_aggr.tsv";
-  my $aggr_file = "$name.month.aggr.tsv";
-  open my $ip_fh, '>', File::Spec->catfile($outdir, $ip_file) or die "Could not open $ip_file: $!";
-  open my $aggr_fh, '>', File::Spec->catfile($outdir, $aggr_file) or die "Could not open $aggr_file: $!";
-  print_ip_rows($ip_fh, $month->{ip}, $m, $end, 'month');
-  print_aggr_rows($aggr_fh, $month->{aggr}, $m, $end, 'month');
-  close $ip_fh;
-  close $aggr_fh;
-
-  my $start_sql = fmt($m);
-  my $existing = $month->{legacy}
-    ? "-- partial month rows created by the former import (incremental UPDATEs) are replaced
-DELETE FROM log_ip_aggr WHERE period_level = 'month' AND period_start_date = '$start_sql';
-DELETE FROM log_aggr WHERE period_level = 'month' AND period_start_date = '$start_sql';"
-    : "DO \$\$ BEGIN
-  IF EXISTS (SELECT 1 FROM log_ip_aggr WHERE period_level = 'month' AND period_start_date = '$start_sql') THEN
-    RAISE EXCEPTION 'month $name is already loaded';
-  END IF;
-END; \$\$;";
   open my $sql, '>', File::Spec->catfile($outdir, "$name.month.sql") or die "Could not open $name.month.sql: $!";
-  print $sql "-- $name: month aggregations (generated by log2sql.pl)
+  print $sql "-- $name: month aggregations from day rows (generated by log2sql.pl)
+\\set ON_ERROR_STOP on
+BEGIN;
+DO \$\$ BEGIN RAISE NOTICE 'IMPORTING MONTH $name [%]', clock_timestamp(); END; \$\$;
+", sql_month($m), "COMMIT;\n";
+  close $sql;
+}
+
+
+# day rows of all days in [$start, $end) from hour rows in the database
+sub sql_days {
+  my ($start, $end) = map { fmt($_) } @_;
+  return "-- day rows from hour rows
+INSERT INTO log_ip_aggr($IP_COLUMNS)
+SELECT date_trunc('day', period_start_date), date_trunc('day', period_start_date) + interval '1 day', 'day'::period_levels,
+       ip, service_id, SUM(cnt_requests), SUM(cnt_units), SUM(cnt_body_bytes_sent), token_used
+FROM log_ip_aggr
+WHERE period_level = 'hour' AND period_start_date >= '$start' AND period_start_date < '$end'
+GROUP BY date_trunc('day', period_start_date), ip, service_id, token_used;
+-- token day rows from token hour rows
+INSERT INTO log_aggr($AGGR_COLUMNS)
+SELECT date_trunc('day', period_start_date), date_trunc('day', period_start_date) + interval '1 day', 'day'::period_levels,
+       NULL, token_id, service_id, SUM(cnt_requests), SUM(cnt_units), SUM(cnt_body_bytes_sent)
+FROM log_aggr
+WHERE period_level = 'hour' AND token_id IS NOT NULL AND period_start_date >= '$start' AND period_start_date < '$end'
+GROUP BY date_trunc('day', period_start_date), token_id, service_id;
+-- endpoint day rows: requests without token, endpoint active since the start of the day
+INSERT INTO log_aggr($AGGR_COLUMNS)
+SELECT li.period_start_date, li.period_end_date, 'day'::period_levels,
+       ue.endpoint_id, NULL, li.service_id, li.cnt_requests, li.cnt_units, li.cnt_body_bytes_sent
+FROM log_ip_aggr li
+  JOIN user_endpoints ue ON li.ip = ue.ip
+WHERE li.period_level = 'day' AND li.period_start_date >= '$start' AND li.period_start_date < '$end'
+  AND li.token_used = FALSE
+  AND ue.is_active = TRUE AND ue.start_date <= li.period_start_date;
+";
+}
+
+
+# month rows from day rows in the database (existing month rows are replaced)
+sub sql_month {
+  my $m = shift;
+  my ($start, $end) = (fmt($m), fmt(month_end($m)));
+  return "DELETE FROM log_ip_aggr WHERE period_level = 'month' AND period_start_date = '$start';
+DELETE FROM log_aggr WHERE period_level = 'month' AND period_start_date = '$start';
+INSERT INTO log_ip_aggr($IP_COLUMNS)
+SELECT '$start', '$end', 'month'::period_levels,
+       ip, service_id, SUM(cnt_requests), SUM(cnt_units), SUM(cnt_body_bytes_sent), token_used
+FROM log_ip_aggr
+WHERE period_level = 'day' AND period_start_date >= '$start' AND period_start_date < '$end'
+GROUP BY ip, service_id, token_used;
+INSERT INTO log_aggr($AGGR_COLUMNS)
+SELECT '$start', '$end', 'month'::period_levels,
+       endpoint_id, token_id, service_id, SUM(cnt_requests), SUM(cnt_units), SUM(cnt_body_bytes_sent)
+FROM log_aggr
+WHERE period_level = 'day' AND period_start_date >= '$start' AND period_start_date < '$end'
+GROUP BY endpoint_id, token_id, service_id;
+";
+}
+
+
+# reimport mode: one transaction deletes hour + day rows of the period, loads new hours,
+# inserts days and recomputes the month (when it is closed)
+sub write_reimport_sql {
+  die "ERROR: no data for $reimport in the input files - nothing generated (database is not changed)\n"
+    unless @reimport_days;
+  my %exported = map { $_->[0] => 1 } @reimport_days;
+  for(my $d = $re_start; $d < $re_end; $d += 86400){
+    print STDERR "WARNING: day ", fmt_day($d), " has no data in the input - its rows will be deleted\n" unless $exported{$d};
+  }
+  my ($s, $e) = (fmt($re_start), fmt($re_end));
+  my $m = month_start($re_start);
+  my $month_closed = month_end($m) <= $loaded_until;
+  my $sql_file = "reimport-$reimport.sql";
+  open my $sql, '>', File::Spec->catfile($outdir, $sql_file) or die "Could not open $sql_file: $!";
+  print $sql "-- reimport of $reimport (generated by log2sql.pl)
 \\set ON_ERROR_STOP on
 \\cd :workingdir
 BEGIN;
-DO \$\$ BEGIN RAISE NOTICE 'IMPORTING MONTH $name [%]', clock_timestamp(); END; \$\$;
-$existing
-\\copy log_ip_aggr(period_start_date, period_end_date, period_level, ip, service_id, cnt_requests, cnt_units, cnt_body_bytes_sent, token_used) FROM '$ip_file'
-\\copy log_aggr(period_start_date, period_end_date, period_level, endpoint_id, token_id, service_id, cnt_requests, cnt_units, cnt_body_bytes_sent) FROM '$aggr_file'
-COMMIT;
+DO \$\$ BEGIN RAISE NOTICE 'REIMPORTING $reimport [%]', clock_timestamp(); END; \$\$;
+DELETE FROM log_ip_aggr WHERE period_level IN ('hour', 'day') AND period_start_date >= '$s' AND period_start_date < '$e';
+DELETE FROM log_aggr WHERE period_level IN ('hour', 'day') AND period_start_date >= '$s' AND period_start_date < '$e';
 ";
+  for my $r (@reimport_days){
+    print $sql "\\copy log_ip_aggr($IP_COLUMNS) FROM '$r->[1]'\n",
+               "\\copy log_aggr($AGGR_COLUMNS) FROM '$r->[2]'\n";
+  }
+  print $sql sql_days($re_start, $re_end);
+  print $sql "-- month rows\n", sql_month($m) if $month_closed;
+  print $sql "COMMIT;\n";
   close $sql;
+  print STDERR "INFO: reimport of $reimport written to $sql_file",
+               ($month_closed ? " (incl. month ".fmt_month($m).")" : " (month is open - month rows are left to the normal import)"), "\n";
 }
 
 
@@ -367,7 +471,6 @@ COMMIT;
 # Returns the name of the dump file or undef.
 sub record_finished_files {
   my $d = shift;
-  return unless defined $d;
   my @finished = grep { $_->{done} && !$_->{recorded} && defined $_->{last_day} && $_->{last_day} <= $d } @files;
   return unless @finished;
   my $files_file = fmt_day($d).".log_files.tsv";
@@ -382,12 +485,12 @@ sub record_finished_files {
 }
 
 
-# Months that are partially (or completely) loaded at day level, but have no valid month rows:
-# month aggregation is initialized from day rows in the database.
-sub seed_months {
+# Months that need month rows: the month of the last loaded day (rows from the former incremental
+# import are replaced) and closed months with day rows but without month rows (e.g. failed import).
+sub find_pending_months {
   return unless $loaded_until;
-  my %to_seed;  # month start => legacy flag
-  # months with day rows and without month rows (e.g. failed month import)
+  my $open_month = month_start($loaded_until);
+  $months_pending{$open_month} = 1 if $open_month != $loaded_until;
   for my $r (@{$dbi->selectall_arrayref(q{
       SELECT DISTINCT to_char(date_trunc('month', d.period_start_date), 'YYYY-MM-DD HH24:MI:SS')
       FROM log_ip_aggr d
@@ -395,41 +498,10 @@ sub seed_months {
         AND NOT EXISTS (SELECT 1 FROM log_ip_aggr m
                         WHERE m.period_level = 'month'
                           AND m.period_start_date = date_trunc('month', d.period_start_date))})}){
-    $to_seed{parse_db_ts($r->[0])} = 0;
-  }
-  # month of the last loaded day - month rows can exist only from the former incremental import
-  my $open_month = month_start($loaded_until);
-  if($open_month != $loaded_until){
-    my ($cnt) = $dbi->selectrow_array(q{
-        SELECT COUNT(1) FROM log_ip_aggr WHERE period_level = 'month' AND period_start_date = ?}, undef, fmt($open_month));
-    if($cnt){
-      print STDERR "WARNING: month ", fmt_month($open_month), " has partial month rows from the former import - they will be replaced\n";
-      $to_seed{$open_month} = 1;
-    } else {
-      $to_seed{$open_month} //= 0;
-    }
-  }
-  for my $m (sort { $a <=> $b } keys %to_seed){
-    my $end = month_end($m);
-    print STDERR "INFO: seeding month ", fmt_month($m), " from day rows in database\n";
-    my $month = $months{$m} = {ip => {}, aggr => {}, legacy => $to_seed{$m}};
-    for my $r (@{$dbi->selectall_arrayref(q{
-        SELECT COALESCE(host(ip), '\N'), COALESCE(service_id::text, '\N'), CASE WHEN token_used THEN 't' ELSE 'f' END,
-               SUM(cnt_requests), SUM(cnt_units), SUM(cnt_body_bytes_sent)
-        FROM log_ip_aggr
-        WHERE period_level = 'day' AND period_start_date >= ? AND period_start_date < ?
-        GROUP BY 1, 2, 3}, undef, fmt($m), fmt($end))}){
-      $month->{ip}->{join("\t", @$r[0..2])} = [@$r[3..5]];
-    }
-    for my $r (@{$dbi->selectall_arrayref(q{
-        SELECT COALESCE(endpoint_id::text, '\N'), COALESCE(token_id::text, '\N'), COALESCE(service_id::text, '\N'),
-               SUM(cnt_requests), SUM(cnt_units), SUM(cnt_body_bytes_sent)
-        FROM log_aggr
-        WHERE period_level = 'day' AND period_start_date >= ? AND period_start_date < ?
-        GROUP BY 1, 2, 3}, undef, fmt($m), fmt($end))}){
-      $month->{aggr}->{join("\t", @$r[0..2])} = [@$r[3..5]];
-    }
-    flush_month($m) if $end <= $loaded_until;
+    my $m = parse_db_ts($r->[0]);
+    next if $m == $open_month;
+    print STDERR "WARNING: month ", fmt_month($m), " has day rows but no month rows - month rows will be created\n";
+    finish_month($m);
   }
 }
 
@@ -473,14 +545,6 @@ sub add {
   $r->[0] += 1;
   $r->[1] += $unit;
   $r->[2] += $bytes;
-}
-
-sub merge {
-  my ($dst, $src) = @_;
-  for my $key (keys %$src){
-    my $r = $dst->{$key} //= [0, 0, 0];
-    $r->[$_] += $src->{$key}->[$_] for 0..2;
-  }
 }
 
 sub get_token_id {

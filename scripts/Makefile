@@ -38,6 +38,21 @@ convert-single-logfile: $(LOGFILE)
 	                       --out-dir $(DIR) $(UNTIL_ARG) \
 	                       --in-files $(LOGFILE)
 
+# replaces an already loaded day (PERIOD=YYYY-MM-DD) or month (PERIOD=YYYY-MM) with data
+# recomputed from LOGFILES (lines outside of PERIOD are ignored, so whole monthly logs can be used)
+#   make reimport PERIOD=2021-12-05 LOGFILES="/var/log/lindat_nginx_access-2021-12.log"
+reimport: $(DATE)
+	$(if $(PERIOD),,$(error PERIOD=YYYY-MM-DD or PERIOD=YYYY-MM is required))
+	$(if $(LOGFILES),,$(error LOGFILES="log files containing PERIOD" is required))
+	perl ./log2sql.pl --db-host $(DB_HOST) \
+	                       --db-database $(DB_NAME) \
+	                       --db-user $(USER_NAME) \
+	                       --db-password='$(PASSWORD)' \
+	                       --out-dir $(DIR) \
+	                       --reimport $(PERIOD) \
+	                       --in-files $(LOGFILES)
+	$(MAKE) import DIR=$(DIR)
+
 # sql files are imported in order (sort puts each month after its days), stops on the first error
 import:
 	export PGPASSWORD=$(PASSWORD); \
