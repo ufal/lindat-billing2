@@ -17,7 +17,9 @@ LOCK="$OUT/.cron-import.lock"
 export LC_ALL=C.UTF-8
 # perl with DBI/DBD::Pg is installed via perlbrew (cron starts with a minimal environment)
 if [ -f "$HOME/perl5/perlbrew/etc/bashrc" ]; then
+  set +u   # perlbrew's bashrc reads unset variables
   source "$HOME/perl5/perlbrew/etc/bashrc"
+  set -u
 fi
 
 mkdir -p "$OUT"
@@ -30,7 +32,10 @@ fi
 DATE="$(date +%Y%m%dT%H%M%S)"
 LOG="$OUT/import-$DATE.log"
 cd "$SCRIPTS" || exit 1
-make import-new DATE="$DATE" OUT="$OUT" > "$LOG" 2>&1
+{
+  echo "INFO: using $(command -v perl) ($(perl -e 'print $^V'))"
+  make import-new DATE="$DATE" OUT="$OUT"
+} > "$LOG" 2>&1
 RC=$?
 echo "$(date '+%F %T') import-$DATE finished with exit code $RC (log: $LOG)" >> "$OUT/cron-import.log"
 
