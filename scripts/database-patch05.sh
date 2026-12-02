@@ -19,6 +19,7 @@
 #   (service_id before period_start_date).
 #
 # log_aggr gets (endpoint_id, period_level, period_start_date) for user/endpoint charts.
+#   It replaces the single-column endpoint_id index (its prefix, also used by ON DELETE CASCADE).
 #
 # Indexes are built CONCURRENTLY - the application and import can keep running.
 # If a build fails, it leaves an INVALID index - drop it (DROP INDEX ...) before running again.
@@ -70,6 +71,7 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS log_aggr_endpoint_period_idx
 DROP INDEX CONCURRENTLY IF EXISTS log_ip_aggr_ip_idx;
 DROP INDEX CONCURRENTLY IF EXISTS log_ip_aggr_overview_idx;
 DROP INDEX CONCURRENTLY IF EXISTS log_ip_aggr_ip_period_idx;
+DROP INDEX CONCURRENTLY IF EXISTS log_aggr_endpoint_id_idx;
 
 ANALYZE log_ip_aggr;
 ANALYZE log_aggr;

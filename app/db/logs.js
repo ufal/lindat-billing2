@@ -232,9 +232,10 @@ exports.getCounts = (startDate,duration,interval, filter = {}) => {
       + `
       SELECT
             intervals.interval AS interval,
-            coalesce(la.cnt_requests,0) AS requests,
-            coalesce(la.cnt_units,0) AS units,
-            coalesce(la.cnt_body_bytes_sent,0) AS body_bytes_sent
+            -- sum over rows of one interval (a user with several endpoints has a row per endpoint)
+            coalesce(sum(la.cnt_requests),0)::bigint AS requests,
+            coalesce(sum(la.cnt_units),0)::bigint AS units,
+            coalesce(sum(la.cnt_body_bytes_sent),0)::bigint AS body_bytes_sent
           FROM
             intervals
             left join
@@ -246,7 +247,7 @@ exports.getCounts = (startDate,duration,interval, filter = {}) => {
                   `+query+`
                 ) la
               ON la.period_start_date = intervals.interval
-          GROUP BY intervals.interval, la.cnt_requests, la.cnt_units, la.cnt_body_bytes_sent
+          GROUP BY intervals.interval
       ORDER BY interval ASC`,
       [startDate,...values])
 
