@@ -241,6 +241,8 @@ exports.getCounts = (startDate,duration,interval, filter = {}) => {
               (SELECT *
                 FROM ` + table +`
                 WHERE period_level = '${interval}'::period_levels
+                  AND period_start_date >= date_trunc('${interval}', timestamp $1)
+                  AND period_start_date < timestamp $1 + interval '1 ${duration}'
                   `+query+`
                 ) la
               ON la.period_start_date = intervals.interval
