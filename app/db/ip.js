@@ -74,6 +74,7 @@ function createFilter(filter){
       'filter_used_token': ' AND lg.token_used = FALSE ',
     },
     'pivot_val': { // change to row !!!
+      'filter_period' : '',
       'filter_service' : ' AND data.service_id IS NULL ',
       'filter_used_token': ' AND data.token_used = FALSE ',
     },
@@ -88,6 +89,8 @@ function createFilter(filter){
   values.level = filter.period.level;
   values.period_interval = '1 ' + values.level;
   query.pivot_ip.filter_period = ' AND lg.period_start_date >= \'$<filter.period_start>\'  AND lg.period_end_date < \'$<filter.period_end>\' ';
+  // values are read only for periods shown in the table (crosstab drops the others anyway)
+  query.pivot_val.filter_period = ' AND data.period_start_date >= \'$<filter.period_start>\'  AND data.period_start_date < \'$<filter.period_end>\' ';
   values.period_start = date2string(filter.period.start,filter.period.level,'full');
   values.period_end = date2string(filter.period.end,filter.period.level,'full');
   query.pivot_col.values = `generate_series(
@@ -170,6 +173,7 @@ FROM crosstab(
          JOIN log_ip_aggr data
            ON data.ip = top.ip
        WHERE data.period_level=\'$<filter.level>\'::period_levels
+         ${query.pivot_val.filter_period}
          ${query.pivot_val.filter_service}  -- AND data.service_id IS NULL
          ${query.pivot_val.filter_used_token} --
        ORDER BY 1,2',
