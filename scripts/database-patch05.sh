@@ -1,13 +1,19 @@
 #!/bin/sh
 #
-# Partial indexes for the "overview" rows of aggregation tables.
+# Indexes for charts and tables that read rows of one IP (or all IPs) / one endpoint.
 #
-# Overview charts (api/data/user/all/...) read rows with ip IS NULL (sum over all IPs).
-# There are only a few such rows per period, but they are mixed with millions of per-IP rows,
-# so the (period_level, period_start_date) index still has to visit all per-IP rows of the range.
-# A partial index contains only the overview rows and is tiny. service_id and token_used are
-# in the key, so the lookup goes directly to the rows of one service (or all services, NULL).
-# Test (65 months of copied data): ~40-77 ms -> ~0.2 ms for api/data/user/all/all/<month>.
+# log_ip_aggr(ip, period_level, service_id, token_used, period_start_date):
+#   Charts read rows of one ip (ip-detail) or ip IS NULL (overview = sum over all IPs) for one
+#   service (or all services, NULL), one level and a time range. These rows are mixed with
+#   millions of per-IP rows, so the (period_level, period_start_date) index has to visit all
+#   of them; the single-column ip index visits the whole history of the IP.
+#   With all filtered columns in the key, the lookup goes directly to the needed rows.
+#   Test (65 months of copied data, 10M rows):
+#     api/data/user/all/all/<month>  ~40-77 ms -> ~1.5 ms
+#     api/data/ip/<ip>/all/<month>   ~50-270 ms -> ~1.5 ms
+#     api/ips (getTop, value join)   ~420 ms -> ~220 ms
+#   The index replaces the single-column ip index (its prefix) and the partial index
+#   log_ip_aggr_overview_idx (ip IS NULL) from the first version of this patch.
 #
 # log_aggr gets (endpoint_id, period_level, period_start_date) for user/endpoint charts.
 #
@@ -53,10 +59,13 @@ psql -U $USER_NAME -p $PORT -q -v "ON_ERROR_STOP=1" $DB_NAME << EOF || exit 1
 
 SET maintenance_work_mem = '1GB';
 
-CREATE INDEX CONCURRENTLY IF NOT EXISTS log_ip_aggr_overview_idx
-    ON log_ip_aggr(period_level, service_id, token_used, period_start_date) WHERE ip IS NULL;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS log_ip_aggr_ip_period_idx
+    ON log_ip_aggr(ip, period_level, service_id, token_used, period_start_date);
 CREATE INDEX CONCURRENTLY IF NOT EXISTS log_aggr_endpoint_period_idx
     ON log_aggr(endpoint_id, period_level, period_start_date);
+
+DROP INDEX CONCURRENTLY IF EXISTS log_ip_aggr_ip_idx;
+DROP INDEX CONCURRENTLY IF EXISTS log_ip_aggr_overview_idx;
 
 ANALYZE log_ip_aggr;
 ANALYZE log_aggr;
