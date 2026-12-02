@@ -41,6 +41,10 @@ LBDataTable.prototype.initialize = function() {
       dataType: 'json',
       type: 'GET',
       url: self.data_url,
+      error: function(xhr){
+        var message = (xhr.responseJSON && xhr.responseJSON.error) || ('Loading data failed (' + xhr.status + ' ' + xhr.statusText + ').');
+        self.table.before(jQuery('<p class="red-text"></p>').text(message));
+      },
       success: function(json){
         var header = jQuery('<thead></thead>');
         var footer = jQuery('<tfoot></tfoot>');

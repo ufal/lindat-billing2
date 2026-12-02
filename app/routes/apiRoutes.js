@@ -343,20 +343,62 @@ router.get('/api/ips', function (req, res, next) {
         filter[key] = value;
       }
     });
-console.log(req.query);
+    const start = req.query.start || (new Date().getFullYear())+'-01-01';
+    const end = req.query.end || (new Date().getFullYear()+1)+'-01-01';
+    const measure = req.query.measure || 'units';
+    const level = req.query.level || 'month';
+    const invalid = validateIPsTable(start, end, measure, level);
+    if (invalid) {
+      res.status(400);
+      res.json({ status: false, error: invalid });
+      return;
+    }
     dataController.getTopIPs(user.user_id,
                             filter,
-                            (req.query.start ||  (new Date().getFullYear())+'-01-01')+' 00:00:00',
-                            (req.query.end ||  (new Date().getFullYear()+1)+'-01-01')+' 00:00:00',
-                            req.query.measure || 'units',
-                            req.query.level || 'month',
+                            start + ' 00:00:00',
+                            end + ' 00:00:00',
+                            measure,
+                            level,
                             req.query.min_exist || 0,
                             (req.query.tokens_incl && req.query.tokens_incl == 'on') || 0
                             ).then(data => {
       res.json(data);
-    }).catch();
+    }).catch(err => {
+      logger.error(err);
+      res.status(500);
+      res.json({ status: false, error: (err && err.reason) || 'Internal error' });
+    });
   }
 });
+
+// Every period (month/day) in the range is one column of the pivot table.
+// PostgreSQL allows at most 1600 columns, and a wider table is not readable anyway.
+const IPS_MAX_COLUMNS = 400;
+const IPS_MEASURES = ['units', 'requests', 'body_bytes_sent'];
+const IPS_LEVELS = ['month', 'day'];
+
+// Returns an error message for invalid parameters, undefined when they are fine.
+function validateIPsTable(start, end, measure, level) {
+  if (!IPS_MEASURES.includes(measure)) {
+    return `Unknown measure "${measure}".`;
+  }
+  if (!IPS_LEVELS.includes(level)) {
+    return `Unknown level "${level}".`;
+  }
+  const startDate = moment(start, 'YYYY-MM-DD', true);
+  const endDate = moment(end, 'YYYY-MM-DD', true);
+  if (!startDate.isValid() || !endDate.isValid()) {
+    return 'Start and end have to be dates in format YYYY-MM-DD.';
+  }
+  const columns = Math.ceil(endDate.diff(startDate, level + 's', true));
+  if (columns < 1) {
+    return 'End has to be after start.';
+  }
+  if (columns > IPS_MAX_COLUMNS) {
+    return `The range has ${columns} ${level}s, at most ${IPS_MAX_COLUMNS} can be shown. Shorten the range or use a longer level.`;
+  }
+  return undefined;
+}
 
 // run for every request
 router.use('/api', function (req, res, next) {
