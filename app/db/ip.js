@@ -88,7 +88,7 @@ function createFilter(filter){
 
   values.level = filter.period.level;
   values.period_interval = '1 ' + values.level;
-  query.pivot_ip.filter_period = ' AND lg.period_start_date >= \'$<filter.period_start>\'  AND lg.period_end_date < \'$<filter.period_end>\' ';
+  query.pivot_ip.filter_period = ' AND lg.period_start_date >= \'$<filter.period_start>\'  AND lg.period_start_date < \'$<filter.period_end>\' ';
   // values are read only for periods shown in the table (crosstab drops the others anyway)
   query.pivot_val.filter_period = ' AND data.period_start_date >= \'$<filter.period_start>\'  AND data.period_start_date < \'$<filter.period_end>\' ';
   values.period_start = date2string(filter.period.start,filter.period.level,'full');
@@ -166,7 +166,7 @@ FROM crosstab(
              lg.cnt_${measure} > $<min_exist>
              AND lg.period_level=\'$<filter.level>\'::period_levels
              ${query.pivot_ip.filter_ip}
-             ${query.pivot_ip.filter_period}  -- AND lg.period_start_date >= ''2021-01-01 00:00:00''  AND lg.period_end_date < ''2022-01-01 00:00:00''
+             ${query.pivot_ip.filter_period}  -- AND lg.period_start_date >= ''2021-01-01 00:00:00''  AND lg.period_start_date < ''2022-01-01 00:00:00''
              ${query.pivot_ip.filter_service} -- AND lg.service_id IS NULL
              ${query.pivot_ip.filter_used_token}
           ) AS top
